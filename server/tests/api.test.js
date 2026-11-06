@@ -1,16 +1,37 @@
 // api.test.js
 // Automated tests for the API. Run them with: npm test
-// Each test builds a fresh app with an in-memory database, so tests never affect each other.
+//
+// By default each test gets a fresh in-memory PGlite database (real Postgres running
+// inside Node), so tests never affect each other and you don't need to install anything.
+//
+// If TEST_DATABASE_URL is set, the same tests run against a real Postgres server instead.
+// GitHub Actions does both. Warning: the tables in that database are emptied before every test.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import request from 'supertest';
 import { openDatabase } from '../src/database.js';
 import { createApp } from '../src/app.js';
 import { getDateStringDaysFromToday } from '../src/dates.js';
 
-function createTestApp() {
-  const database = openDatabase(':memory:');
+const testDatabaseUrl = process.env.TEST_DATABASE_URL;
+
+async function openEmptyTestDatabase() {
+  if (testDatabaseUrl) {
+    const database = await openDatabase({ databaseUrl: testDatabaseUrl });
+    await database.query('TRUNCATE applications, users RESTART IDENTITY CASCADE');
+    return database;
+  }
+  return openDatabase(); // no folder = in-memory PGlite
+}
+
+// "t" is the test itself. t.after() closes the database when the test finishes.
+async function createTestApp(t) {
+  const database = await openEmptyTestDatabase();
+  t.after(() => database.close());
   return createApp({ database, jwtSecret: 'test-secret' });
 }
 
@@ -32,14 +53,14 @@ const sampleApplication = {
   notes: 'Referred by a classmate.',
 };
 
-test('health check works', async () => {
-  const app = createTestApp();
+test('health check works', async (t) => {
+  const app = await createTestApp(t);
   const response = await request(app).get('/api/health').expect(200);
   assert.equal(response.body.status, 'ok');
 });
 
-test('sign up logs you in and never returns the password hash', async () => {
-  const app = createTestApp();
+test('sign up logs you in and never returns the password hash', async (t) => {
+  const app = await createTestApp(t);
   const agent = request.agent(app);
 
   const signupResponse = await agent
@@ -54,8 +75,8 @@ test('sign up logs you in and never returns the password hash', async () => {
   assert.equal(meResponse.body.email, 'student@example.com');
 });
 
-test('sign up rejects short passwords and duplicate emails', async () => {
-  const app = createTestApp();
+test('sign up rejects short passwords and duplicate emails', async (t) => {
+  const app = await createTestApp(t);
   await request(app)
     .post('/api/auth/signup')
     .send({ email: 'a@b.com', password: 'short' })
@@ -68,8 +89,8 @@ test('sign up rejects short passwords and duplicate emails', async () => {
     .expect(409);
 });
 
-test('login works with the right password and fails with the wrong one', async () => {
-  const app = createTestApp();
+test('login works with the right password and fails with the wrong one', async (t) => {
+  const app = await createTestApp(t);
   await createLoggedInAgent(app, 'login@example.com');
 
   await request(app)
@@ -90,35 +111,36 @@ test('login works with the right password and fails with the wrong one', async (
   await agent.get('/api/auth/me').expect(200);
 });
 
-test('logout clears the login cookie', async () => {
-  const app = createTestApp();
+test('logout clears the login cookie', async (t) => {
+  const app = await createTestApp(t);
   const agent = await createLoggedInAgent(app);
   await agent.post('/api/auth/logout').expect(204);
   await agent.get('/api/auth/me').expect(401);
 });
 
-test('applications require login', async () => {
-  const app = createTestApp();
+test('applications require login', async (t) => {
+  const app = await createTestApp(t);
   await request(app).get('/api/applications').expect(401);
   await request(app).post('/api/applications').send(sampleApplication).expect(401);
 });
 
-test('a forged login cookie is rejected', async () => {
-  const app = createTestApp();
+test('a forged login cookie is rejected', async (t) => {
+  const app = await createTestApp(t);
   await request(app)
     .get('/api/applications')
     .set('Cookie', 'token=not-a-real-token')
     .expect(401);
 });
 
-test('create, read, update, and delete an application', async () => {
-  const app = createTestApp();
+test('create, read, update, and delete an application', async (t) => {
+  const app = await createTestApp(t);
   const agent = await createLoggedInAgent(app);
 
   // Create
   const createResponse = await agent.post('/api/applications').send(sampleApplication).expect(201);
   const applicationId = createResponse.body.id;
   assert.equal(createResponse.body.company, 'Acme Robotics');
+  assert.equal(createResponse.body.dateApplied, '2026-11-01'); // dates come back as plain strings
   assert.equal(createResponse.body.followUpDate, null); // empty date is saved as null
 
   // Read
@@ -138,8 +160,8 @@ test('create, read, update, and delete an application', async () => {
   assert.equal(listAfterDelete.body.length, 0);
 });
 
-test('bad input is rejected with a helpful message', async () => {
-  const app = createTestApp();
+test('bad input is rejected with a helpful message', async (t) => {
+  const app = await createTestApp(t);
   const agent = await createLoggedInAgent(app);
 
   const missingCompany = await agent
@@ -150,8 +172,22 @@ test('bad input is rejected with a helpful message', async () => {
 
   await agent.post('/api/applications').send({ ...sampleApplication, status: 'Ghosted' }).expect(400);
   await agent.post('/api/applications').send({ ...sampleApplication, dateApplied: '2026-13-45' }).expect(400);
+  await agent.post('/api/applications').send({ ...sampleApplication, dateApplied: '2026-02-30' }).expect(400);
   await agent.post('/api/applications').send({ ...sampleApplication, jobLink: 'javascript:alert(1)' }).expect(400);
   await agent.delete('/api/applications/not-a-number').expect(400);
+  await agent.delete('/api/applications/99999999999').expect(400); // too big for a Postgres INTEGER
+  await agent.put('/api/applications/-4').send(sampleApplication).expect(400);
+
+  // Leap days are real dates, though.
+  await agent.post('/api/applications').send({ ...sampleApplication, dateApplied: '2028-02-29' }).expect(201);
+
+  // Postgres rejects the "null character", so it gets stripped instead of crashing the server.
+  const withNullCharacter = await agent
+    .post('/api/applications')
+    .send({ ...sampleApplication, company: 'Acme\u0000 Robotics' })
+    .expect(201);
+  assert.equal(withNullCharacter.body.company, 'Acme Robotics');
+  await agent.get('/api/applications?search=%00').expect(200);
 
   await agent
     .post('/api/applications')
@@ -160,8 +196,8 @@ test('bad input is rejected with a helpful message', async () => {
     .expect(400);
 });
 
-test('you can filter by status and search by company or role', async () => {
-  const app = createTestApp();
+test('you can filter by status and search by company or role', async (t) => {
+  const app = await createTestApp(t);
   const agent = await createLoggedInAgent(app);
 
   await agent.post('/api/applications').send({ ...sampleApplication, company: 'Google', status: 'Applied' });
@@ -179,8 +215,8 @@ test('you can filter by status and search by company or role', async () => {
   assert.equal(searchRole.body[0].company, 'Stripe');
 });
 
-test("users can't see or change each other's applications", async () => {
-  const app = createTestApp();
+test("users can't see or change each other's applications", async (t) => {
+  const app = await createTestApp(t);
   const firstUser = await createLoggedInAgent(app, 'first@example.com');
   const secondUser = await createLoggedInAgent(app, 'second@example.com');
 
@@ -194,8 +230,8 @@ test("users can't see or change each other's applications", async () => {
   await secondUser.delete(`/api/applications/${firstUsersApplicationId}`).expect(404);
 });
 
-test('stats count statuses, response rate, and follow-ups due', async () => {
-  const app = createTestApp();
+test('stats count statuses, response rate, and follow-ups due', async (t) => {
+  const app = await createTestApp(t);
   const agent = await createLoggedInAgent(app);
 
   const inThreeDays = getDateStringDaysFromToday(3);
@@ -216,4 +252,39 @@ test('stats count statuses, response rate, and follow-ups due', async () => {
   assert.equal(stats.followUpsDueCount, 1); // Rejected ones don't need a follow-up
   assert.equal(stats.countsByStatus.Applied, 2);
   assert.equal(stats.countsByStatus.Offer, 0);
+});
+
+test('saved data is still there after the server restarts', async (t) => {
+  // Simulate a restart: open the database, save something, close it, then open it again.
+  // Locally that means a PGlite folder on disk; in CI it's the real Postgres server.
+  let localDataFolder;
+  if (!testDatabaseUrl) {
+    localDataFolder = fs.mkdtempSync(path.join(os.tmpdir(), 'tracker-test-'));
+    t.after(() => fs.rmSync(localDataFolder, { recursive: true, force: true }));
+  }
+
+  const firstDatabase = await openDatabase({ databaseUrl: testDatabaseUrl, localDataFolder });
+  if (testDatabaseUrl) {
+    await firstDatabase.query('TRUNCATE applications, users RESTART IDENTITY CASCADE');
+  }
+  const firstApp = createApp({ database: firstDatabase, jwtSecret: 'test-secret' });
+  const firstAgent = await createLoggedInAgent(firstApp, 'restart@example.com');
+  await firstAgent.post('/api/applications').send(sampleApplication).expect(201);
+  await firstDatabase.close();
+
+  // "Restart": a brand-new connection and a brand-new app.
+  const secondDatabase = await openDatabase({ databaseUrl: testDatabaseUrl, localDataFolder });
+  t.after(() => secondDatabase.close());
+  const secondApp = createApp({ database: secondDatabase, jwtSecret: 'test-secret' });
+  const secondAgent = request.agent(secondApp);
+
+  await secondAgent
+    .post('/api/auth/login')
+    .send({ email: 'restart@example.com', password: 'password123' })
+    .expect(200);
+
+  const listResponse = await secondAgent.get('/api/applications').expect(200);
+  assert.equal(listResponse.body.length, 1);
+  assert.equal(listResponse.body[0].company, 'Acme Robotics');
+  assert.equal(listResponse.body[0].dateApplied, '2026-11-01');
 });
