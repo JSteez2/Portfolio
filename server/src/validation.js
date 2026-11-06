@@ -18,11 +18,12 @@ export const statusesThatNeedFollowUp = ['Applied', 'Online Assessment', 'Interv
 export const statusesThatMeanHeardBack = ['Online Assessment', 'Interviewing', 'Offer', 'Rejected'];
 
 // Turns anything into a trimmed string. Non-strings (numbers, null, objects) become ''.
-function cleanText(value) {
+// Postgres refuses text containing the "null character" (\u0000), so we strip it out.
+export function cleanText(value) {
   if (typeof value !== 'string') {
     return '';
   }
-  return value.trim();
+  return value.replaceAll('\u0000', '').trim();
 }
 
 // Returns true for a real calendar date written as YYYY-MM-DD.
@@ -31,8 +32,17 @@ function isValidDateString(dateText) {
   if (!looksLikeDate) {
     return false;
   }
-  // Date.parse returns NaN for impossible dates like 2026-13-45.
-  return !Number.isNaN(Date.parse(dateText));
+
+  // JavaScript quietly "fixes" impossible dates: Feb 30 becomes Mar 2.
+  // Postgres would reject them, so we build the date and check that
+  // the year, month, and day all come back unchanged.
+  const [year, month, day] = dateText.split('-').map(Number);
+  const builtDate = new Date(Date.UTC(year, month - 1, day));
+
+  const yearMatches = builtDate.getUTCFullYear() === year;
+  const monthMatches = builtDate.getUTCMonth() === month - 1; // months start at 0
+  const dayMatches = builtDate.getUTCDate() === day;
+  return yearMatches && monthMatches && dayMatches;
 }
 
 export function validateEmailAndPassword(requestBody) {

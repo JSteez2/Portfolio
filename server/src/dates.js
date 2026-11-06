@@ -1,7 +1,7 @@
 // dates.js
 // Small helpers for working with dates written as YYYY-MM-DD strings.
 // Comparing those strings alphabetically gives the same order as comparing the dates,
-// which is why we can store dates as plain text in SQLite.
+// which is why the stats code can compare follow-up dates as plain text.
 
 export function formatDateAsYearMonthDay(dateObject) {
   const year = dateObject.getFullYear();

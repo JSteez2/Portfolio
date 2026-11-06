@@ -18,12 +18,27 @@ const loginCookieName = 'token';
 const sevenDaysInMilliseconds = 7 * 24 * 60 * 60 * 1000;
 const bcryptSaltRounds = 10;
 
+// Postgres error code for "this value already exists in a UNIQUE column".
+const uniqueViolationErrorCode = '23505';
+
 export function createAuthRouter(database, jwtSecret) {
   const router = express.Router();
 
-  const findUserByEmail = database.prepare('SELECT * FROM users WHERE email = ?');
-  const findUserById = database.prepare('SELECT id, email, createdAt FROM users WHERE id = ?');
-  const insertUser = database.prepare('INSERT INTO users (email, passwordHash) VALUES (?, ?)');
+  async function findUserByEmail(email) {
+    const rows = await database.query(
+      'SELECT id, email, password_hash AS "passwordHash" FROM users WHERE email = $1',
+      [email]
+    );
+    return rows[0]; // undefined if no user has that email
+  }
+
+  async function findUserById(userId) {
+    const rows = await database.query(
+      'SELECT id, email, created_at AS "createdAt" FROM users WHERE id = $1',
+      [userId]
+    );
+    return rows[0];
+  }
 
   function setLoginCookie(response, userId) {
     const token = jwt.sign({ userId }, jwtSecret, { expiresIn: '7d' });
@@ -42,23 +57,38 @@ export function createAuthRouter(database, jwtSecret) {
       return response.status(400).json({ error: errors[0], details: errors });
     }
 
-    const existingUser = findUserByEmail.get(email);
+    const accountTakenMessage = 'An account with that email already exists.';
+    const existingUser = await findUserByEmail(email);
     if (existingUser) {
-      return response.status(409).json({ error: 'An account with that email already exists.' });
+      return response.status(409).json({ error: accountTakenMessage });
     }
 
     const passwordHash = await bcrypt.hash(password, bcryptSaltRounds);
-    const insertResult = insertUser.run(email, passwordHash);
-    const newUserId = Number(insertResult.lastInsertRowid);
 
-    setLoginCookie(response, newUserId);
-    return response.status(201).json(findUserById.get(newUserId));
+    let newUser;
+    try {
+      const rows = await database.query(
+        'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email, created_at AS "createdAt"',
+        [email, passwordHash]
+      );
+      newUser = rows[0];
+    } catch (insertError) {
+      // Two sign-ups with the same email at the exact same moment:
+      // the UNIQUE rule in the database stops the second one.
+      if (insertError.code === uniqueViolationErrorCode) {
+        return response.status(409).json({ error: accountTakenMessage });
+      }
+      throw insertError;
+    }
+
+    setLoginCookie(response, newUser.id);
+    return response.status(201).json(newUser);
   });
 
   // POST /api/auth/login  { email, password }
   router.post('/login', async (request, response) => {
     const { email, password } = validateEmailAndPassword(request.body);
-    const user = findUserByEmail.get(email);
+    const user = await findUserByEmail(email);
 
     // Same message whether the email or the password is wrong,
     // so attackers can't use this to find out which emails have accounts.
@@ -73,7 +103,7 @@ export function createAuthRouter(database, jwtSecret) {
     }
 
     setLoginCookie(response, user.id);
-    return response.json(findUserById.get(user.id));
+    return response.json(await findUserById(user.id));
   });
 
   // POST /api/auth/logout
@@ -83,8 +113,8 @@ export function createAuthRouter(database, jwtSecret) {
   });
 
   // GET /api/auth/me  -> the logged-in user, or 401
-  router.get('/me', requireLogin(jwtSecret), (request, response) => {
-    const user = findUserById.get(request.userId);
+  router.get('/me', requireLogin(jwtSecret), async (request, response) => {
+    const user = await findUserById(request.userId);
     if (!user) {
       return response.status(401).json({ error: 'Please log in.' });
     }

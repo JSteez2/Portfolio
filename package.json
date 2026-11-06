@@ -2,7 +2,7 @@
   "name": "internship-tracker",
   "version": "1.0.0",
   "private": true,
-  "description": "Full-stack app for tracking internship applications: React + Node/Express + SQLite, with login, stats, tests, and CI.",
+  "description": "Full-stack app for tracking internship applications: React + Node/Express + PostgreSQL, with login, stats, tests, and CI.",
   "workspaces": [
     "server",
     "client"
