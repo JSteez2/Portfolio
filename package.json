@@ -1,0 +1,21 @@
+{
+  "name": "internship-tracker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Full-stack app for tracking internship applications: React + Node/Express + SQLite, with login, stats, tests, and CI.",
+  "workspaces": [
+    "server",
+    "client"
+  ],
+  "scripts": {
+    "dev:server": "npm run dev -w server",
+    "dev:client": "npm run dev -w client",
+    "build": "npm run build -w client",
+    "start": "npm start -w server",
+    "test": "npm test -w server"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "MIT"
+}

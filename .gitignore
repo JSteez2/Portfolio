@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build output
+client/dist/
+
+# Local database files (never commit real user data)
+server/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Secrets
+.env
+.env.local
+
+# Editor / OS clutter
+.DS_Store
+.vscode/
+.idea/
+*.log
+coverage/
