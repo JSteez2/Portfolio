@@ -27,10 +27,10 @@ A full-stack web app for keeping track of internship applications: where you app
 | --- | --- |
 | Frontend | React 19, Vite, plain CSS |
 | Backend | Node.js 22, Express 5 |
-| Database | SQLite (Node's built-in `node:sqlite` module) |
+| Database | PostgreSQL: [Neon](https://neon.com) in production, [PGlite](https://pglite.dev) (Postgres compiled to WebAssembly) for local dev and tests |
 | Auth | bcryptjs, jsonwebtoken, httpOnly cookies |
-| Testing | Node's built-in test runner + Supertest (12 API tests) |
-| CI | GitHub Actions runs the tests and builds the app on every push |
+| Testing | Node's built-in test runner + Supertest (13 API tests, run against PGlite and a real Postgres 16 server) |
+| CI | GitHub Actions runs the tests twice (PGlite and Postgres 16) and builds the app on every push |
 
 ## Run it locally
 
@@ -56,11 +56,16 @@ npm run dev:client
 
 Open http://localhost:5173 and create an account. The React dev server forwards every `/api` request to the Express server on port 3001.
 
+No database to install: without a `DATABASE_URL`, the server uses PGlite (real Postgres running inside Node) and saves your data in `server/data/pglite`. To use a hosted Postgres database instead, put its connection string in `server/.env` as `DATABASE_URL`.
+
 ### Run the tests
 
 ```bash
-npm test
+npm test                                             # in-process PGlite, nothing to install
+TEST_DATABASE_URL=postgres://... npm test            # against a real Postgres server
 ```
+
+> `TEST_DATABASE_URL` tables are emptied before every test, so never point it at a database with real data.
 
 ### Production build
 
@@ -88,7 +93,7 @@ internship-tracker/
 │   ├── src/
 │   │   ├── server.js          Entry point: settings, database, start listening
 │   │   ├── app.js             Builds the Express app (used by server + tests)
-│   │   ├── database.js        Opens SQLite, creates tables
+│   │   ├── database.js        Connects to Postgres (or PGlite locally), creates tables
 │   │   ├── authRoutes.js      Sign up, log in, log out, requireLogin middleware
 │   │   ├── applicationRoutes.js  CRUD + stats
 │   │   ├── validation.js      Checks all input before it hits the database
@@ -113,19 +118,35 @@ All `/api/applications` routes require you to be logged in.
 | PUT | `/api/applications/:id` | Update an application |
 | DELETE | `/api/applications/:id` | Delete an application |
 
-## Deploying
+## Deploying (free: Neon + Render)
 
-The app runs as **one Node web service**, so it works on hosts like Render or Railway:
+The app runs as **one Node web service** plus a **Postgres database**. Free hosting for both:
 
-- **Build command:** `npm ci --include=dev && npm run build`
-- **Start command:** `npm start`
-- **Environment variables:** `NODE_ENV=production` and `JWT_SECRET=<long random string>`
+**1. Database: Neon**
+1. Sign up at [neon.com](https://neon.com) and create a project.
+2. Click **Connect** and copy the connection string (it starts with `postgresql://`).
 
-> **Note:** SQLite stores data in a file. On hosts whose free tier doesn't keep files between restarts, your data will reset. To keep it, attach a persistent disk or volume and set `DATABASE_FILE` to a path on it.
+**2. Web service: Render**
+1. Sign up at [render.com](https://render.com) with GitHub, then **New → Web Service** and pick this repo.
+2. **Build command:** `npm ci --include=dev && npm run build`
+3. **Start command:** `npm start`
+4. **Instance type:** Free
+5. **Environment variables:**
+   - `NODE_ENV` = `production`
+   - `JWT_SECRET` = a long random string (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`)
+   - `DATABASE_URL` = the Neon connection string
+6. Deploy. The tables are created automatically on first start.
+
+Because the data lives in Neon, it survives Render restarts and redeploys. A free Render service sleeps when nobody has used it for a while, so the first visit after that takes about a minute to load.
+
+> The logs may show a `SECURITY WARNING` about `sslmode=require` from the `pg` library. It's harmless; changing `sslmode=require` to `sslmode=verify-full` in `DATABASE_URL` silences it.
 
 ## Design decisions
 
-- **SQLite over Postgres:** zero setup for anyone cloning the repo, and plenty for one person's applications. Swapping to Postgres later would mostly mean changing `database.js` and the SQL in the route files.
+- **Postgres in production, PGlite locally:** a hosted Postgres database keeps data safe across restarts and redeploys, while PGlite means anyone can clone the repo and run it with no database setup. Both speak the same SQL, and `database.js` wraps them behind one `query(sql, values)` function, so the routes don't know which one they're talking to.
+- **Tests run against both:** CI runs the full test suite on PGlite and on a real Postgres 16 server, including a test that restarts the database and checks the data is still there.
+- **snake_case in the database, camelCase in JSON:** Postgres convention for column names, JavaScript convention for the API. The `SELECT ... AS "jobLink"` aliases do the conversion in one place.
+- **Strict date validation:** JavaScript turns Feb 30 into Mar 2 without complaining, but Postgres rejects it, so `validation.js` checks that every date is a real calendar date before it reaches the database.
 - **httpOnly cookie instead of localStorage for the token:** JavaScript on the page can't read it, which limits the damage from cross-site scripting.
 - **Same error message for a wrong email and a wrong password**, so the login form can't be used to check which emails have accounts.
 - **404 instead of 403** when you touch someone else's application, so the API doesn't confirm that it exists.
